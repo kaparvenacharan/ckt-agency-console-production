@@ -115,11 +115,11 @@ function RecentCalls({ calls }: { calls: any[] }) {
           {calls.slice(0, 6).map((c, i) => (
             <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 0', borderBottom: '1px solid var(--border)' }}>
               <div>
-                <div style={{ fontSize: 13, color: 'var(--text)' }}>{c.caller_name || c.caller_phone || 'Unknown'}</div>
-                <div style={{ fontSize: 11, color: 'var(--text3)' }}>{c.caller_phone || ''}</div>
+                <div style={{ fontSize: 13, color: 'var(--text)' }}>{c.caller_name || c.caller_phone || c.phone_number || 'Unknown'}</div>
+                <div style={{ fontSize: 11, color: 'var(--text3)' }}>{c.caller_phone || c.phone_number || ''}</div>
               </div>
               <div style={{ textAlign: 'right' }}>
-                {c.booked && <span className="badge badge-green" style={{ fontSize: 10 }}>Booked</span>}
+                {(c.booked || c.was_booked) && <span className="badge badge-green" style={{ fontSize: 10 }}>Booked</span>}
                 <div style={{ fontSize: 10, color: 'var(--text3)', marginTop: 4 }}>
                   {c.created_at ? new Date(c.created_at).toLocaleDateString() : ''}
                 </div>

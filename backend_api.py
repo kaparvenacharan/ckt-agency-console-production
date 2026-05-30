@@ -431,10 +431,34 @@ async def api_get_stats():
     import db
 
     try:
-        return db.fetch_stats()
+        stats = dict(db.fetch_stats())
+        raw_calls = db.fetch_call_logs(limit=6)
+        recent_calls = []
+        for row in raw_calls:
+            recent_calls.append({
+                "id": row.get("id"),
+                "caller_name": row.get("caller_name"),
+                "phone_number": row.get("phone_number"),
+                "caller_phone": row.get("phone_number"),
+                "created_at": row.get("created_at"),
+                "was_booked": row.get("was_booked"),
+                "booked": row.get("was_booked"),
+                "duration_seconds": row.get("duration_seconds"),
+                "summary": row.get("summary"),
+            })
+        stats["recent_calls"] = recent_calls
+        stats["recent_appointments"] = db.fetch_appointments(limit=6)
+        return stats
     except Exception as exc:
         logger.error(f"Error fetching stats: {exc}")
-        return {"total_calls": 0, "total_bookings": 0, "avg_duration": 0, "booking_rate": 0}
+        return {
+            "total_calls": 0,
+            "total_bookings": 0,
+            "avg_duration": 0,
+            "booking_rate": 0,
+            "recent_calls": [],
+            "recent_appointments": [],
+        }
 
 
 @app.get("/api/billing/settings")
