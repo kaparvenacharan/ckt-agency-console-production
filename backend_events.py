@@ -88,4 +88,3 @@ def handle_call_no_booking(
         config=config,
     )
     return []
-

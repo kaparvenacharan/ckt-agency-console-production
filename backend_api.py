@@ -454,6 +454,8 @@ async def api_get_stats():
         return {
             "total_calls": 0,
             "total_bookings": 0,
+            "calls_today": 0,
+            "bookings_today": 0,
             "avg_duration": 0,
             "booking_rate": 0,
             "recent_calls": [],
@@ -791,6 +793,131 @@ async def api_call_single(request: Request):
         )
 
 
+# ---------------------------------------------------------------------------
+# Bulk campaign queue — sequential call processing
+# ---------------------------------------------------------------------------
+
+import uuid as _uuid_module
+
+_campaign_registry: dict[str, dict] = {}
+_campaign_locks: dict[str, asyncio.Lock] = {}
+_CAMPAIGN_CALL_TIMEOUT = 300  # 5 minutes max wait per call
+_CAMPAIGN_POLL_INTERVAL = 5   # seconds between completion checks
+
+
+async def _wait_for_call_completion(room_name: str, timeout: int = _CAMPAIGN_CALL_TIMEOUT) -> str:
+    """
+    Poll the call_logs table for a record matching this room_name.
+    The agent writes the call log in unified_shutdown_hook when the call ends.
+    Returns 'completed', 'failed', or 'timeout'.
+    """
+    import db as _db
+
+    elapsed = 0
+    while elapsed < timeout:
+        await asyncio.sleep(_CAMPAIGN_POLL_INTERVAL)
+        elapsed += _CAMPAIGN_POLL_INTERVAL
+        try:
+            rows = _db.fetch_call_logs(limit=1, call_room_id=room_name)
+            if rows:
+                return "completed"
+        except Exception:
+            pass
+        # Also check active_calls for a "completed" status
+        try:
+            supabase = _db.get_supabase()
+            if supabase:
+                res = (
+                    supabase.table("active_calls")
+                    .select("status")
+                    .eq("room_id", room_name)
+                    .limit(1)
+                    .execute()
+                )
+                active_rows = res.data or []
+                if active_rows and str(active_rows[0].get("status", "")).lower() == "completed":
+                    return "completed"
+        except Exception:
+            pass
+    return "timeout"
+
+
+async def _process_campaign_sequentially(campaign_id: str, numbers: list[str], config: dict) -> None:
+    """Background task: process each number one at a time."""
+    campaign = _campaign_registry.get(campaign_id)
+    if not campaign:
+        return
+
+    lock = _campaign_locks.setdefault(campaign_id, asyncio.Lock())
+    if lock.locked():
+        logger.warning("[BULK] Campaign %s already has a running worker; skipping.", campaign_id)
+        return
+
+    async with lock:
+        campaign["status"] = "running"
+        processed_phones: set[str] = set()
+
+        for idx, phone in enumerate(numbers):
+            # Duplicate prevention within campaign
+            normalized = phone.strip()
+            if normalized in processed_phones:
+                campaign["results"].append({
+                    "phone": phone,
+                    "status": "skipped",
+                    "message": "Duplicate number in campaign",
+                })
+                campaign["completed_count"] += 1
+                continue
+            processed_phones.add(normalized)
+
+            campaign["current_index"] = idx
+            campaign["current_phone"] = phone
+
+            try:
+                result = await dispatch_outbound_call(phone, config=config)
+                room_name = result.get("room", "")
+                dispatch_id = result.get("dispatch_id", "")
+                logger.info(
+                    "[BULK] Campaign %s: dispatched call %d/%d to %s (room=%s)",
+                    campaign_id, idx + 1, len(numbers), phone, room_name,
+                )
+
+                # Wait for this call to finish before starting the next
+                call_outcome = await _wait_for_call_completion(room_name)
+                logger.info(
+                    "[BULK] Campaign %s: call to %s finished with outcome=%s",
+                    campaign_id, phone, call_outcome,
+                )
+
+                campaign["results"].append({
+                    "phone": phone,
+                    "status": "ok",
+                    "dispatch_id": dispatch_id,
+                    "room": room_name,
+                    "outcome": call_outcome,
+                    "message": result.get("message"),
+                })
+            except Exception as exc:
+                logger.error("[BULK] Campaign %s: call dispatch error for %s: %s", campaign_id, phone, exc)
+                from livekit import api as lk_api
+                if isinstance(exc, lk_api.TwirpError):
+                    msg = f"LiveKit API error: {exc.message}"
+                elif isinstance(exc, ValueError):
+                    msg = str(exc)
+                else:
+                    msg = "Unable to dispatch this call right now."
+                campaign["results"].append({"phone": phone, "status": "error", "message": msg})
+
+            campaign["completed_count"] += 1
+
+        campaign["status"] = "completed"
+        campaign["current_phone"] = None
+        logger.info(
+            "[BULK] Campaign %s completed: %d/%d calls processed.",
+            campaign_id, campaign["completed_count"], len(numbers),
+        )
+
+
 @app.post("/api/call/bulk")
 async def api_call_bulk(request: Request):
     data = await request.json()
@@ -799,32 +926,50 @@ async def api_call_bulk(request: Request):
         numbers = [str(item).strip() for item in raw_numbers if str(item).strip()]
     else:
         numbers = [item.strip() for item in str(raw_numbers).splitlines() if item.strip()]
-    results = []
+
+    if not numbers:
+        return JSONResponse({"status": "error", "message": "No phone numbers provided."}, status_code=400)
+
     config = _load_runtime_config()
-    for phone in numbers:
-        try:
-            result = await dispatch_outbound_call(phone, config=config)
-            results.append(
-                {
-                    "phone": phone,
-                    "status": "ok",
-                    "dispatch_id": result["dispatch_id"],
-                    "room": result["room"],
-                    "message": result.get("message"),
-                }
-            )
-            logger.info(f"Bulk outbound dispatched to {phone}: {result['dispatch_id']}")
-        except Exception as exc:
-            logger.error(f"Bulk call dispatch error for {phone}: {exc}")
-            from livekit import api as lk_api
-            if isinstance(exc, lk_api.TwirpError):
-                msg = f"LiveKit API error: {exc.message}"
-            elif isinstance(exc, ValueError):
-                msg = str(exc)
-            else:
-                msg = "Unable to dispatch this call right now."
-            results.append({"phone": phone, "status": "error", "message": msg})
-    return {"results": results, "total": len(results)}
+    campaign_id = str(_uuid_module.uuid4())
+
+    _campaign_registry[campaign_id] = {
+        "campaign_id": campaign_id,
+        "status": "queued",
+        "total": len(numbers),
+        "completed_count": 0,
+        "current_index": -1,
+        "current_phone": None,
+        "results": [],
+        "numbers": numbers,
+    }
+
+    # Launch sequential processing in the background
+    asyncio.create_task(_process_campaign_sequentially(campaign_id, numbers, config))
+
+    logger.info("[BULK] Campaign %s created with %d numbers (sequential mode).", campaign_id, len(numbers))
+    return {
+        "status": "ok",
+        "campaign_id": campaign_id,
+        "total": len(numbers),
+        "message": "Campaign queued. Calls will be processed sequentially, one at a time.",
+    }
+
+
+@app.get("/api/call/bulk/{campaign_id}/status")
+async def api_call_bulk_status(campaign_id: str):
+    campaign = _campaign_registry.get(campaign_id)
+    if not campaign:
+        return JSONResponse({"status": "error", "message": "Campaign not found."}, status_code=404)
+    return {
+        "campaign_id": campaign["campaign_id"],
+        "status": campaign["status"],
+        "total": campaign["total"],
+        "completed_count": campaign["completed_count"],
+        "current_index": campaign["current_index"],
+        "current_phone": campaign["current_phone"],
+        "results": campaign["results"],
+    }
 
 
 @app.get("/health")

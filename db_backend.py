@@ -585,6 +585,8 @@ def fetch_stats() -> dict[str, int]:
         "avg_duration": 0,
         "booking_rate": 0,
         "credit_balance": 0,
+        "calls_today": 0,
+        "bookings_today": 0,
     }
     supabase = get_supabase()
     if not supabase:
@@ -598,12 +600,28 @@ def fetch_stats() -> dict[str, int]:
         durations = [row["duration_seconds"] for row in rows if row.get("duration_seconds")]
         avg_duration = round(sum(durations) / len(durations)) if durations else 0
         booking_rate = round((bookings / total) * 100) if total else 0
+
+        # Calculate calls_today and bookings_today using IST timezone
+        now_ist = datetime.now(_IST)
+        start_of_today_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_date_str = start_of_today_ist.date().isoformat()
+
+        # Query call_logs by call_date
+        calls_today_data = supabase.table("call_logs").select("id").eq("call_date", today_date_str).execute().data or []
+        calls_today = len(calls_today_data)
+
+        # Query appointments by created_at >= start of today in IST
+        bookings_today_data = supabase.table("appointments").select("id").gte("created_at", start_of_today_ist.isoformat()).execute().data or []
+        bookings_today = len(bookings_today_data)
+
         return {
             "total_calls": total,
             "total_bookings": bookings,
             "avg_duration": avg_duration,
             "booking_rate": booking_rate,
             "credit_balance": get_credit_balance(),
+            "calls_today": calls_today,
+            "bookings_today": bookings_today,
         }
     except Exception as exc:
         logger.error(f"Failed to fetch stats: {exc}")

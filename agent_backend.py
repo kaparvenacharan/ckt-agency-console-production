@@ -904,7 +904,7 @@ class OutboundAssistant(Agent):
             + "Use the knowledge-base tool before guessing.\n"
             + "When facts are not confirmed, say so plainly.\n"
             + "Default next steps are an appointment, a callback, or a human transfer.\n"
-            + "When the caller asks to book, schedule, reserve, or confirm a meeting/appointment and a valid slot is agreed, call save_booking_intent immediately. Do not wait until after the call."
+            + "When the caller asks to book, schedule, reserve, or confirm a meeting and a valid date/time has been agreed upon, call save_booking_intent immediately during the conversation. Do not wait until after the call ends. Execute the tool as soon as the slot is confirmed."
             + get_ist_time_context()
             + get_language_instruction(str(self._live_config.get('lang_preset') or 'multilingual'))
         )
