@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import {
   LayoutDashboard, Settings, PhoneCall, Users, Calendar,
-  BookOpen, Radio, Menu, X, Zap, Wallet
+  BookOpen, Radio, Menu, X, Zap, Wallet, LogOut
 } from 'lucide-react';
+import { useAuth } from '../lib/AuthContext';
 
 const NAV = [
   { to: '/', icon: LayoutDashboard, label: 'Overview' },
@@ -102,6 +103,8 @@ export default function Layout({ children }: { children: React.ReactNode }) {
 }
 
 function SidebarContent({ onNav }: { onNav: () => void }) {
+  const { user, signOut } = useAuth();
+
   return (
     <>
       {/* Logo */}
@@ -155,7 +158,24 @@ function SidebarContent({ onNav }: { onNav: () => void }) {
       </nav>
 
       {/* Footer */}
-      <div style={{ padding: '12px 18px', borderTop: '1px solid var(--border)' }}>
+      <div style={{ padding: '12px 18px', borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {user && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <span style={{ fontSize: 11, color: 'var(--text3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontFamily: 'JetBrains Mono, monospace' }}>
+              {user.email}
+            </span>
+            <button
+              onClick={signOut}
+              title="Log out"
+              style={{
+                background: 'none', border: 'none', color: 'var(--text3)',
+                padding: 4, cursor: 'pointer', flexShrink: 0,
+              }}
+            >
+              <LogOut size={14} />
+            </button>
+          </div>
+        )}
         <div style={{ fontSize: 10, color: 'var(--text3)', fontFamily: 'JetBrains Mono, monospace' }}>
           earnwithckt.in
         </div>

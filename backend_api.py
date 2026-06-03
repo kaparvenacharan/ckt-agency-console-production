@@ -842,8 +842,15 @@ async def _wait_for_call_completion(room_name: str, timeout: int = _CAMPAIGN_CAL
     return "timeout"
 
 
-async def _process_campaign_sequentially(campaign_id: str, numbers: list[str], config: dict) -> None:
-    """Background task: process each number one at a time."""
+async def _process_campaign_sequentially(
+    campaign_id: str,
+    contact_entries: list[dict],
+    config: dict,
+) -> None:
+    """Background task: process each contact entry one at a time.
+
+    Each entry is a dict with keys: phone, caller_name, extra_metadata.
+    """
     campaign = _campaign_registry.get(campaign_id)
     if not campaign:
         return
@@ -857,7 +864,11 @@ async def _process_campaign_sequentially(campaign_id: str, numbers: list[str], c
         campaign["status"] = "running"
         processed_phones: set[str] = set()
 
-        for idx, phone in enumerate(numbers):
+        for idx, entry in enumerate(contact_entries):
+            phone = entry["phone"]
+            caller_name = entry.get("caller_name", "")
+            extra_metadata = entry.get("extra_metadata") or None
+
             # Duplicate prevention within campaign
             normalized = phone.strip()
             if normalized in processed_phones:
@@ -874,12 +885,17 @@ async def _process_campaign_sequentially(campaign_id: str, numbers: list[str], c
             campaign["current_phone"] = phone
 
             try:
-                result = await dispatch_outbound_call(phone, config=config)
+                result = await dispatch_outbound_call(
+                    phone,
+                    config=config,
+                    caller_name=caller_name,
+                    extra_metadata=extra_metadata,
+                )
                 room_name = result.get("room", "")
                 dispatch_id = result.get("dispatch_id", "")
                 logger.info(
                     "[BULK] Campaign %s: dispatched call %d/%d to %s (room=%s)",
-                    campaign_id, idx + 1, len(numbers), phone, room_name,
+                    campaign_id, idx + 1, len(contact_entries), phone, room_name,
                 )
 
                 # Wait for this call to finish before starting the next
@@ -914,20 +930,44 @@ async def _process_campaign_sequentially(campaign_id: str, numbers: list[str], c
         campaign["current_phone"] = None
         logger.info(
             "[BULK] Campaign %s completed: %d/%d calls processed.",
-            campaign_id, campaign["completed_count"], len(numbers),
+            campaign_id, campaign["completed_count"], len(contact_entries),
         )
 
 
 @app.post("/api/call/bulk")
 async def api_call_bulk(request: Request):
     data = await request.json()
-    raw_numbers = data.get("numbers") or data.get("phone_numbers") or ""
-    if isinstance(raw_numbers, list):
-        numbers = [str(item).strip() for item in raw_numbers if str(item).strip()]
-    else:
-        numbers = [item.strip() for item in str(raw_numbers).splitlines() if item.strip()]
 
-    if not numbers:
+    # ── Build contact_entries: list[{phone, caller_name, extra_metadata}] ──
+    contact_entries: list[dict] = []
+
+    contacts_raw = data.get("contacts")  # structured CSV rows
+    if contacts_raw and isinstance(contacts_raw, list):
+        for row in contacts_raw:
+            phone = str(row.get("phone_number") or row.get("phone") or "").strip()
+            if not phone:
+                continue
+            caller_name = str(row.get("name") or row.get("caller_name") or "").strip()
+            business_name = str(row.get("business_name") or "").strip()
+            extra_meta = {}
+            if business_name:
+                extra_meta["business_name"] = business_name
+            contact_entries.append({
+                "phone": phone,
+                "caller_name": caller_name,
+                "extra_metadata": extra_meta if extra_meta else None,
+            })
+    else:
+        # Backward-compatible: plain phone number list / newline string
+        raw_numbers = data.get("numbers") or data.get("phone_numbers") or ""
+        if isinstance(raw_numbers, list):
+            numbers = [str(item).strip() for item in raw_numbers if str(item).strip()]
+        else:
+            numbers = [item.strip() for item in str(raw_numbers).splitlines() if item.strip()]
+        for phone in numbers:
+            contact_entries.append({"phone": phone, "caller_name": "", "extra_metadata": None})
+
+    if not contact_entries:
         return JSONResponse({"status": "error", "message": "No phone numbers provided."}, status_code=400)
 
     config = _load_runtime_config()
@@ -936,22 +976,22 @@ async def api_call_bulk(request: Request):
     _campaign_registry[campaign_id] = {
         "campaign_id": campaign_id,
         "status": "queued",
-        "total": len(numbers),
+        "total": len(contact_entries),
         "completed_count": 0,
         "current_index": -1,
         "current_phone": None,
         "results": [],
-        "numbers": numbers,
+        "numbers": [entry["phone"] for entry in contact_entries],
     }
 
     # Launch sequential processing in the background
-    asyncio.create_task(_process_campaign_sequentially(campaign_id, numbers, config))
+    asyncio.create_task(_process_campaign_sequentially(campaign_id, contact_entries, config))
 
-    logger.info("[BULK] Campaign %s created with %d numbers (sequential mode).", campaign_id, len(numbers))
+    logger.info("[BULK] Campaign %s created with %d contacts (sequential mode).", campaign_id, len(contact_entries))
     return {
         "status": "ok",
         "campaign_id": campaign_id,
-        "total": len(numbers),
+        "total": len(contact_entries),
         "message": "Campaign queued. Calls will be processed sequentially, one at a time.",
     }
 
