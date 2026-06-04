@@ -78,6 +78,7 @@ def _maybe_relaunch_in_venv() -> None:
 from livekit import api, rtc
 from livekit.agents import Agent, AgentSession, JobContext, RoomInputOptions, WorkerOptions, cli, llm
 from livekit.agents.types import APIConnectOptions
+from backend_config import DEFAULT_FIRST_LINE
 
 try:
     from livekit.plugins import google as google_plugin
@@ -120,8 +121,23 @@ _IST = timezone(timedelta(hours=5, minutes=30))
 _call_timestamps: dict[str, list[float]] = defaultdict(list)
 _caller_history_cache: dict[str, tuple[float, dict[str, str]]] = {}
 CALLER_HISTORY_CACHE_TTL = 300.0
-RATE_LIMIT_CALLS = 5
-RATE_LIMIT_WINDOW = 3600
+RATE_LIMIT_CALLS = parse_int(os.getenv("RATE_LIMIT_CALLS"), 20)
+RATE_LIMIT_WINDOW = parse_int(os.getenv("RATE_LIMIT_WINDOW_SECONDS"), 3600)
+
+def _parse_whitelist(raw_val: str | None) -> set[str]:
+    res = set()
+    if not raw_val:
+        return res
+    for p in raw_val.split(","):
+        p_clean = p.strip()
+        if p_clean:
+            res.add(p_clean)
+            norm = db.normalize_phone_number(p_clean)
+            if norm:
+                res.add(norm)
+    return res
+
+TEST_PHONE_WHITELIST = _parse_whitelist(os.getenv("TEST_PHONE_WHITELIST"))
 GEMINI_3_1_FLASH_LIVE_INPUT_AUDIO_PER_MIN_USD = 0.005
 GEMINI_3_1_FLASH_LIVE_OUTPUT_AUDIO_PER_MIN_USD = 0.018
 
@@ -200,13 +216,35 @@ _GEMINI_TTS_DISK_CACHE_VERSION = "v1"
 
 
 def is_rate_limited(phone: str) -> bool:
-    if phone in ("unknown", "demo"):
+    normalized_phone = db.normalize_phone_number(phone) or phone
+    
+    # Check if whitelisted
+    if normalized_phone in TEST_PHONE_WHITELIST or phone in TEST_PHONE_WHITELIST:
+        logger.info("[RATE-LIMIT] bypassed because of whitelist: %s", phone)
         return False
+
+    if phone in ("unknown", "demo"):
+        logger.info("[RATE-LIMIT] allowed: %s", phone)
+        return False
+
     now = time.time()
     _call_timestamps[phone] = [stamp for stamp in _call_timestamps[phone] if now - stamp < RATE_LIMIT_WINDOW]
+    
     if len(_call_timestamps[phone]) >= RATE_LIMIT_CALLS:
+        if _call_timestamps[phone]:
+            oldest_stamp = _call_timestamps[phone][0]
+            time_until_expiry = max(0.0, oldest_stamp + RATE_LIMIT_WINDOW - now)
+        else:
+            time_until_expiry = float(RATE_LIMIT_WINDOW)
+        logger.warning(
+            "[RATE-LIMIT] rate-limited: %s. Try again in %.1f seconds.",
+            phone,
+            time_until_expiry
+        )
         return True
+
     _call_timestamps[phone].append(now)
+    logger.info("[RATE-LIMIT] allowed: %s", phone)
     return False
 
 
@@ -392,8 +430,11 @@ def estimate_gemini_live_cost_usd(duration_seconds: int | float) -> float:
     return round(minutes * blended_audio_rate, 5)
 
 
-def get_opening_greeting(config: dict | None, first_line: str | None = None) -> str:
-    return str((config or {}).get("first_line") or first_line or DEFAULT_FIRST_LINE).strip() or DEFAULT_FIRST_LINE
+def get_opening_greeting(config: dict | None, first_line: str | None = None, lead_name: str = "") -> str:
+    greeting = str((config or {}).get("first_line") or first_line or DEFAULT_FIRST_LINE).strip() or DEFAULT_FIRST_LINE
+    if lead_name:
+        greeting = re.sub(r"^(Hello)\s*!", rf"\1 {lead_name},", greeting, count=1)
+    return greeting
 
 
 def get_sip_participant_identity(phone_number: str | None) -> str:
@@ -880,9 +921,11 @@ class OutboundAssistant(Agent):
         phone_digits = re.sub(r"\D", "", db.normalize_phone_number(self._caller_profile.get("phone_number") or ""))
         phone_hint = phone_digits[-4:] if len(phone_digits) >= 4 else ""
         caller_name = str(self._caller_profile.get("display_name") or "").strip()
+        lead_name = str(self._caller_profile.get("lead_name") or "").strip()
+        effective_name = caller_name or lead_name
         caller_context = [
             "[CALLER CONTEXT]",
-            f"Known caller name: {caller_name or 'unknown'}",
+            f"Known caller name: {effective_name or 'unknown'}",
         ]
         if trusted_phone and phone_hint:
             caller_context.extend(
@@ -903,6 +946,8 @@ class OutboundAssistant(Agent):
             + "Do not promise WhatsApp messages, reminders, demo links, or follow-up automation.\n"
             + "Use the knowledge-base tool before guessing.\n"
             + "When facts are not confirmed, say so plainly.\n"
+            + "If the caller's name is known, use it naturally in conversation (e.g. 'Hi Rahul, this is Aria from CKT Agency'). "
+            + "If the name is unknown, greet with a simple 'Hi' without saying 'undefined', 'null', or leaving a blank where the name would be.\n"
             + "Default next steps are an appointment, a callback, or a human transfer.\n"
             + "When the caller asks to book, schedule, reserve, or confirm a meeting and a valid date/time has been agreed upon, call save_booking_intent immediately during the conversation. Do not wait until after the call ends. Execute the tool as soon as the slot is confirmed."
             + get_ist_time_context()
@@ -913,7 +958,7 @@ class OutboundAssistant(Agent):
         super().__init__(instructions=prompt, tools=tools)
 
     async def on_enter(self) -> None:
-        greeting = get_opening_greeting(self._live_config, self._first_line)
+        greeting = self._first_line or get_opening_greeting(self._live_config)
         if not gemini_live_supports_scripted_generation(self._live_config):
             await say_with_gemini_tts(self.session, greeting, self._live_config, purpose="opening line")
             return
@@ -938,6 +983,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     phone_number = None
     caller_name = ""
+    lead_name = ""
     caller_phone = "unknown"
     job_meta: dict = {}
 
@@ -949,10 +995,14 @@ async def entrypoint(ctx: JobContext) -> None:
                 job_meta = parsed
                 phone_number = parsed.get("phone_number")
                 caller_name = str(parsed.get("caller_name") or "").strip()
+                lead_name = str(parsed.get("lead_name") or "").strip()
             elif isinstance(parsed, str):
                 phone_number = parsed
         except Exception:
             pass
+
+    if not caller_name and lead_name:
+        caller_name = lead_name
 
     for identity, participant in ctx.room.remote_participants.items():
         if participant.name and participant.name not in ("", "Caller", "Unknown"):
@@ -969,7 +1019,6 @@ async def entrypoint(ctx: JobContext) -> None:
     caller_phone = db.normalize_phone_number(phone_number or "") or "unknown"
 
     if is_rate_limited(caller_phone):
-        logger.warning("[RATE-LIMIT] Blocked %s", caller_phone)
         return
 
     live_config = get_live_config(caller_phone if caller_phone != "unknown" else None)
@@ -979,7 +1028,7 @@ async def entrypoint(ctx: JobContext) -> None:
         return
 
     if not gemini_live_supports_scripted_generation(live_config):
-        prefetch_gemini_tts(live_config, get_opening_greeting(live_config), purpose="opening line")
+        prefetch_gemini_tts(live_config, get_opening_greeting(live_config, lead_name=lead_name), purpose="opening line")
 
     async def get_caller_context(phone: str) -> dict[str, str]:
         normalized_phone = db.normalize_phone_number(phone or "")
@@ -1079,6 +1128,7 @@ async def entrypoint(ctx: JobContext) -> None:
     caller_profile = {
         "phone_number": "" if caller_phone == "unknown" else caller_phone,
         "display_name": caller_name,
+        "lead_name": lead_name,
         "trusted_phone": caller_phone != "unknown",
         "confirmed_phone": caller_phone != "unknown",
         "source": str(caller_context.get("source") or "").strip() or ("sip" if caller_phone != "unknown" else "unknown"),
@@ -1100,9 +1150,10 @@ async def entrypoint(ctx: JobContext) -> None:
     agent_tools.room_name = ctx.room.name
     agent_tools._sip_identity = sip_participant_identity
 
+    greeting_first_line = get_opening_greeting(live_config, lead_name=lead_name)
     agent = OutboundAssistant(
         agent_tools=agent_tools,
-        first_line=str(live_config.get("first_line") or ""),
+        first_line=greeting_first_line,
         live_config=live_config,
         caller_profile=caller_profile,
         runtime_state=runtime_state,

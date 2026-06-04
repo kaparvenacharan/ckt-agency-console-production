@@ -58,7 +58,7 @@ function parseCsv(text: string): { contacts: CsvContact[]; errors: string[] } {
 
 export default function Outbound() {
   const [tab, setTab] = useState<'single' | 'bulk'>('single');
-  const [single, setSingle] = useState({ phone_number: '', first_message: '', metadata: '' });
+  const [single, setSingle] = useState({ phone_number: '', lead_name: '', first_message: '', metadata: '' });
   const [bulk, setBulk] = useState({ numbers: '', first_message: '', metadata: '' });
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState<any[]>([]);
@@ -107,6 +107,7 @@ export default function Outbound() {
     try {
       const r = await api.callSingle({
         phone_number: single.phone_number,
+        lead_name: single.lead_name || undefined,
         first_message: single.first_message || undefined,
         metadata: single.metadata ? JSON.parse(single.metadata) : undefined,
       });
@@ -191,6 +192,10 @@ export default function Outbound() {
             <div className="form-group">
               <label className="label">Phone Number *</label>
               <input value={single.phone_number} onChange={setSingleF('phone_number')} placeholder="+1 (555) 000-0000" className="font-mono" />
+            </div>
+            <div className="form-group">
+              <label className="label">Lead Name (optional)</label>
+              <input value={single.lead_name} onChange={setSingleF('lead_name')} placeholder="e.g. Rahul Sharma" />
             </div>
             <div className="form-group">
               <label className="label">First Message (optional)</label>

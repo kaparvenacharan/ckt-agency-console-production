@@ -765,12 +765,14 @@ async def api_kb_search(request: Request):
 async def api_call_single(request: Request):
     data = await request.json()
     phone = str(data.get("phone") or data.get("phone_number") or "").strip()
+    lead_name = str(data.get("lead_name") or data.get("name") or data.get("caller_name") or "").strip()
     config = _load_runtime_config()
     try:
         result = await dispatch_outbound_call(
             phone,
             config=config,
-            caller_name=str(data.get("caller_name") or "").strip(),
+            caller_name=lead_name,
+            extra_metadata={"lead_name": lead_name} if lead_name else None,
         )
         logger.info(f"Outbound call dispatched to {phone}: {result['dispatch_id']}")
         return result
@@ -952,6 +954,8 @@ async def api_call_bulk(request: Request):
             extra_meta = {}
             if business_name:
                 extra_meta["business_name"] = business_name
+            if caller_name:
+                extra_meta["lead_name"] = caller_name
             contact_entries.append({
                 "phone": phone,
                 "caller_name": caller_name,
